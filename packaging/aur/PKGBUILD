@@ -32,8 +32,7 @@ optdepends=(
   'e2fsprogs: ext4 USB formatting support'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-# Replace SKIP with the release tarball checksum (`updpkgsums`) before AUR submission.
-sha256sums=('SKIP')
+sha256sums=('5e571131f662cdfa81fefc8a279a34173fbbd435fb20649a172326cc9c1b92ed')
 
 build() {
   cmake -B build -S "Kavrune-${pkgver}" -G Ninja \
