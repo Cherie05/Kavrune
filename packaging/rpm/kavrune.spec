@@ -1,7 +1,7 @@
 Name:           kavrune
 Version:        0.2.0
 Release:        1%{?dist}
-Summary:        Native Linux USB image writer with readback verification
+Summary:        Native Linux USB image writer with read-back verification
 
 License:        MIT
 URL:            https://github.com/Cherie05/Kavrune
@@ -19,6 +19,8 @@ BuildRequires:  glib2-devel
 BuildRequires:  python3
 BuildRequires:  desktop-file-utils
 BuildRequires:  appstream
+BuildRequires:  xorg-x11-server-Xvfb
+BuildRequires:  dbus-daemon
 
 Requires:       udisks2 >= 2.9
 Requires:       polkit
@@ -30,10 +32,10 @@ Requires:       hicolor-icon-theme
 %description
 Kavrune is a native offline Linux desktop utility and CLI for streaming raw
 hybrid ISO, IMG, and RAW disk images to removable USB drives with mandatory
-O_DIRECT SHA-256 readback verification.
+O_DIRECT SHA-256 read-back verification.
 
 Privileged storage operations run strictly unprivileged through UDisks2 and the
-desktop Polkit authentication agent without custom root daemons or setuid
+desktop Polkit authentication agent without custom root daemons or SUID
 binaries. Includes system/ZFS/overlay protection, blank-serial composite USB
 pinning, GPT header cleanup, drive formatting, raw backup, and read-only scans.
 
@@ -42,6 +44,7 @@ pinning, GPT header cleanup, drive formatting, raw backup, and read-only scans.
 
 %build
 %cmake -G Ninja \
+  -DBUILD_SHARED_LIBS=OFF \
   -DBUILD_TESTING=ON \
   -DKAVRUNE_BUILD_DESKTOP=ON \
   -DKAVRUNE_SANITIZERS=OFF
@@ -53,7 +56,7 @@ pinning, GPT header cleanup, drive formatting, raw backup, and read-only scans.
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/org.kavrune.Kavrune.desktop
 appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/org.kavrune.Kavrune.metainfo.xml
-%ctest --output-on-failure -E 'offline-local-workflows|synthetic-bios-boot'
+%ctest --output-on-failure --parallel 1 -E 'offline-local-workflows|synthetic-bios-boot'
 
 %files
 %license LICENSE
@@ -63,6 +66,7 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/org.kavrune.Kavr
 %{_datadir}/icons/hicolor/scalable/apps/org.kavrune.Kavrune.svg
 %{_datadir}/metainfo/org.kavrune.Kavrune.metainfo.xml
 %{_datadir}/doc/kavrune/
+%exclude %{_datadir}/doc/kavrune/LICENSE
 
 %changelog
 * Thu Dec 03 2026 Kavrune Contributors <https://github.com/Cherie05/Kavrune/security> - 0.2.0-1
