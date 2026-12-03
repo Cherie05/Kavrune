@@ -1,0 +1,57 @@
+# Maintainer: Kavrune contributors <https://github.com/Cherie05/Kavrune/security>
+pkgname=kavrune
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Native Linux USB image writer with mandatory SHA-256 readback verification'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Cherie05/Kavrune'
+license=('MIT')
+depends=(
+  'gtk4'
+  'libadwaita'
+  'glib2'
+  'openssl'
+  'udisks2'
+  'polkit'
+  'hicolor-icon-theme'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'glib2-devel'
+  'python'
+)
+checkdepends=(
+  'xorg-server-xvfb'
+  'dbus'
+)
+optdepends=(
+  'dosfstools: FAT32 USB formatting support'
+  'exfatprogs: exFAT USB formatting support'
+  'e2fsprogs: ext4 USB formatting support'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Replace SKIP with the release tarball checksum (`updpkgsums`) before AUR submission.
+sha256sums=('SKIP')
+
+build() {
+  cmake -B build -S "Kavrune-${pkgver}" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DBUILD_TESTING=ON \
+    -DKAVRUNE_BUILD_DESKTOP=ON \
+    -Wno-dev
+  cmake --build build
+}
+
+check() {
+  # Run all non-hardware safety, storage-topology, CLI, and GTK suites.
+  # Exclude host-specific seccomp/QEMU tests that depend on optional runtime harnesses.
+  ctest --test-dir build --output-on-failure -E 'offline-local-workflows|synthetic-bios-boot'
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install build
+  install -Dm644 "Kavrune-${pkgver}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

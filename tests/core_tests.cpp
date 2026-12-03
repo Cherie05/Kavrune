@@ -643,7 +643,7 @@ void writing_tests(const Temp& temp) {
     const auto hash = write_image(source, target.fd, target_data.size(), true, [&](const Progress& p) { stages.push_back(p.stage); }, cancel);
     auto written = get(target_path);
     check(std::equal(source_data.begin(), source_data.end(), written.begin()), "multi-chunk image was copied exactly");
-    check(std::all_of(written.begin() + static_cast<std::ptrdiff_t>(source_data.size()), written.end(), [](unsigned char c) { return c == 0xf5; }), "target tail is untouched");
+    check(std::all_of(written.begin() + static_cast<std::ptrdiff_t>(source_data.size()), written.end(), [](unsigned char c) { return c == 0; }), "trailing tail inside final 1 MiB is zeroed");
     check(hash == checksum(source_path, "SHA-256", {}, cancel), "writer returns source SHA-256");
     check(std::find(stages.begin(), stages.end(), "Synchronizing") != stages.end() && stages.back() == "Complete", "sync and complete stages reported");
     check(::fcntl(target.fd, F_GETFD) >= 0, "caller retains target fd ownership");
@@ -1035,6 +1035,106 @@ void safe_self_test_tests(const Temp& temp) {
     }
     check(std::filesystem::is_empty(scratch), "early cancellation creates no temporary media");
 }
+
+void ghost_gpt_wipe_tests(const Temp& temp) {
+    std::atomic_bool cancel = false;
+    const auto source_path = temp.file("small-gpt-iso.img");
+    auto source_data = gpt_fixture(); // 128 KiB valid GPT image
+    put(source_path, source_data);
+    const auto source = inspect_image(source_path);
+    const auto expected_sha = checksum(source_path, "SHA-256", {}, cancel);
+
+    // 1. Target significantly larger than 2 MiB with synthetic backup GPT in final sectors.
+    const size_t large_size = 4 * 1024 * 1024;
+    std::vector<unsigned char> target_data(large_size, 0xa5);
+    const size_t backup_hdr_off = large_size - 512;
+    std::memcpy(target_data.data() + backup_hdr_off, "EFI PART", 8);
+    std::memcpy(target_data.data() + large_size - 33 * 512, "STALE_GPT_ENTRIES", 17);
+    const auto target_path = temp.file("large-usb.img");
+    put(target_path, target_data);
+    {
+        Descriptor target(target_path);
+        const auto written_sha = write_image(source, target.fd, large_size, true, {}, cancel);
+        check(written_sha == expected_sha, "DirectReadback SHA-256 hashes strictly the image bytes after ghost GPT wipe");
+    }
+    const auto after_large = get(target_path);
+    check(std::equal(source_data.begin(), source_data.end(), after_large.begin()), "written image matches source byte-for-byte");
+    const size_t head_wipe_end = 1024 * 1024;
+    const size_t tail_wipe_start = large_size - 1024 * 1024;
+    check(std::all_of(after_large.begin() + static_cast<std::ptrdiff_t>(source_data.size()),
+                      after_large.begin() + static_cast<std::ptrdiff_t>(head_wipe_end),
+                      [](unsigned char c) { return c == 0; }),
+          "remaining portion of first 1 MiB is zeroed before streaming");
+    check(std::all_of(after_large.begin() + static_cast<std::ptrdiff_t>(std::max(source_data.size(), head_wipe_end)),
+                      after_large.begin() + static_cast<std::ptrdiff_t>(tail_wipe_start),
+                      [](unsigned char c) { return c == 0xa5; }),
+          "middle region between first 1 MiB and final 1 MiB stays untouched");
+    check(std::all_of(after_large.begin() + static_cast<std::ptrdiff_t>(tail_wipe_start),
+                      after_large.end(), [](unsigned char c) { return c == 0; }),
+          "final 1 MiB is completely zeroed, wiping backup GPT header and table");
+    const std::string tail_str(after_large.begin() + static_cast<std::ptrdiff_t>(tail_wipe_start), after_large.end());
+    check(tail_str.find("EFI PART") == std::string::npos, "synthetic EFI PART signature is completely removed");
+
+    // 2. Small targets < 2 MiB (1.5 MiB, 1 MiB, 512 B, 10 B) clamp cleanly without underflow/OOB.
+    for (const size_t small_cap : {size_t(1536 * 1024), size_t(1024 * 1024), size_t(512), size_t(10)}) {
+        const size_t img_len = small_cap / 2;
+        const auto small_src_path = temp.file("small-" + std::to_string(small_cap) + ".img");
+        const auto small_src_data = pattern(img_len);
+        put(small_src_path, small_src_data);
+        const auto small_img = inspect_image(small_src_path);
+        const auto small_sha = checksum(small_src_path, "SHA-256", {}, cancel);
+
+        std::vector<unsigned char> small_tgt(small_cap, 0x5a);
+        if (small_cap >= 16) std::memcpy(small_tgt.data() + small_cap - 8, "EFI PART", 8);
+        const auto small_tgt_path = temp.file("small-tgt-" + std::to_string(small_cap) + ".img");
+        put(small_tgt_path, small_tgt);
+        Descriptor tgt(small_tgt_path);
+        const auto got_sha = write_image(small_img, tgt.fd, small_cap, true, {}, cancel);
+        check(got_sha == small_sha, "small-target write + readback succeeds");
+        const auto result = get(small_tgt_path);
+        check(result.size() == small_cap, "small-target size is unchanged");
+        check(std::equal(small_src_data.begin(), small_src_data.end(), result.begin()), "small-target image matches");
+        check(std::all_of(result.begin() + static_cast<std::ptrdiff_t>(img_len), result.end(),
+                          [](unsigned char c) { return c == 0; }),
+              "small-target remaining tail is cleanly zeroed");
+    }
+
+    // 3. Separate O_WRONLY write FD + O_RDONLY readback FD verification path.
+    put(target_path, target_data);
+    {
+        Descriptor write_only(target_path, O_WRONLY);
+        Descriptor read_only(target_path, O_RDONLY);
+        const auto split_sha = write_image(source, write_only.fd, large_size, true, {}, cancel, read_only.fd);
+        check(split_sha == expected_sha, "O_WRONLY target with companion O_RDONLY readback FD verifies SHA-256");
+        const auto after_split = get(target_path);
+        check(std::all_of(after_split.begin() + static_cast<std::ptrdiff_t>(tail_wipe_start),
+                          after_split.end(), [](unsigned char c) { return c == 0; }),
+              "split-FD write also zeroes trailing 1 MiB backup GPT area");
+        Descriptor wrong_readback(source_path, O_RDONLY);
+        fails([&] { write_image(source, write_only.fd, large_size, true, {}, cancel, wrong_readback.fd); },
+              "mismatched readback descriptor is rejected before writing");
+    }
+
+    // 4. JSON formatting & sanitization helpers.
+    check(json_escape("ok\n\"\\\xff") == "\"ok\\n\\\"\\\\\\u0000\"" || json_escape("ok\n\"\\\xff") == "\"ok\\n\\\"\\\\\xef\xbf\xbd\"",
+          "json_escape normalizes invalid UTF-8 and escapes quotes/newlines");
+    Device dev;
+    dev.id = "usb:1-2";
+    dev.path = "/dev/sdb";
+    dev.vendor = "Generic";
+    dev.model = "Flash";
+    dev.size = 1024;
+    dev.serial_missing = true;
+    dev.usb_port = "1-2 (devpath 2)";
+    dev.usb_vid = "0781";
+    dev.usb_pid = "5567";
+    const auto djson = device_json(dev);
+    check(djson.find("\"serial_missing\":true") != std::string::npos &&
+          djson.find("\"usb_port\":\"1-2 (devpath 2)\"") != std::string::npos &&
+          djson.find("\"vid\":\"0781\"") != std::string::npos &&
+          djson.find("\"pid\":\"5567\"") != std::string::npos,
+          "device_json exposes serial_missing and fallback USB identity fields");
+}
 }
 
 int main() {
@@ -1048,6 +1148,7 @@ int main() {
         backup_and_scan_tests(temp);
         log_and_utility_tests(temp);
         safe_self_test_tests(temp);
+        ghost_gpt_wipe_tests(temp);
         std::cout << "Passed " << assertions << " core assertions; only temporary regular files were written.\n";
         return 0;
     } catch (const std::exception& error) {

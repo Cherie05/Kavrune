@@ -456,6 +456,73 @@ struct DesktopUiTest {
         progress_regressions(ui);
         legal_regressions(ui);
         standards_regressions(ui);
+
+        // Blank-serial yellow warning banner, final confirmation clarity, and Copy Diagnostics JSON.
+        Device blank_drive;
+        blank_drive.object_path = "/org/freedesktop/UDisks2/block_devices/sdd";
+        blank_drive.drive_path = "/org/freedesktop/UDisks2/drives/Generic_Flash";
+        blank_drive.path = "/dev/sdd";
+        blank_drive.vendor = "Generic";
+        blank_drive.model = "USB Reader";
+        blank_drive.serial = "";
+        blank_drive.serial_missing = true;
+        blank_drive.usb_port = "1-3 (devpath 3)";
+        blank_drive.usb_vid = "058f";
+        blank_drive.usb_pid = "6387";
+        blank_drive.id = "Generic@usb:058f:6387:1-3_devpath_3:16008609792:1000001";
+        blank_drive.connection = "usb";
+        blank_drive.sysfs_path = "/sys/devices/pci/usb1/1-3/block/sdd";
+        blank_drive.size = 16008609792ULL;
+        blank_drive.device_number = 2096;
+        blank_drive.time_detected = 1000001;
+        blank_drive.removable = true;
+        ui.devices_ = {drive, blank_drive};
+        ui.all_discovered_devices_ = ui.devices_;
+        ui.syncing_selection_ = true;
+        kavrune::ui::replace_device_choices(ui.device_model_, "Choose a USB drive…",
+                                            {"Synthetic USB · 1 GiB", "Generic USB Reader · 14.9 GiB"});
+        ui.syncing_selection_ = false;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(ui.dropdowns_[0]), 1);
+        for (auto* w : ui.device_serial_warnings_)
+            workflow_check(!gtk_widget_get_visible(w), "serial-missing warning banner stays hidden for drives with a serial");
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(ui.dropdowns_[0]), 2);
+        for (auto* w : ui.device_serial_warnings_)
+            workflow_check(gtk_widget_get_visible(w), "blank-serial USB shows clear yellow warning banner");
+        workflow_check(text(ui.device_technical_[0]).find("1-3 (devpath 3)") != std::string::npos &&
+                       text(ui.device_technical_[0]).find("058f:6387") != std::string::npos,
+                       "drive details display physical USB port and VID:PID");
+
+        auto* confirm = ui.build_confirm_dialog("Erase USB and create", blank_drive, true, "Write test image", [] {});
+        g_object_ref_sink(confirm);
+        const std::string body = adw_message_dialog_get_body(ADW_MESSAGE_DIALOG(confirm));
+        const std::string proceed_btn = adw_message_dialog_get_response_label(ADW_MESSAGE_DIALOG(confirm), "proceed");
+        workflow_check(body.find("Generic USB Reader") != std::string::npos &&
+                       body.find("14.9 GiB") != std::string::npos &&
+                       body.find("16,008,609,792 bytes") != std::string::npos &&
+                       body.find("1-3 (devpath 3)") != std::string::npos,
+                       "destructive confirmation explicitly displays exact USB model, human+exact capacity, and physical USB port");
+        workflow_check(proceed_btn.find("Generic USB Reader") != std::string::npos &&
+                       proceed_btn.find("14.9 GiB") != std::string::npos,
+                       "destructive confirmation button identifies target model and capacity");
+        workflow_check(!adw_message_dialog_get_response_enabled(ADW_MESSAGE_DIALOG(confirm), "proceed"),
+                       "destructive confirmation starts disabled until drive name is typed");
+        auto* extra_child = adw_message_dialog_get_extra_child(ADW_MESSAGE_DIALOG(confirm));
+        workflow_check(extra_child && gtk_widget_has_css_class(gtk_widget_get_first_child(extra_child), "warning-note"),
+                       "blank-serial confirmation displays the yellow warning banner inside the dialog");
+        g_object_unref(confirm);
+
+        ui.image_ = image;
+        ui.last_self_test_ = SelfTestResult{8388645, std::string(64, 'b')};
+        ui.copy_structured_diagnostics();
+        const std::string diag_json = ui.diagnostics_json();
+        workflow_check(diag_json.find(KAVRUNE_VERSION) != std::string::npos &&
+                       diag_json.find("\"synthetic.img\"") != std::string::npos &&
+                       diag_json.find("\"serial_missing\":true") != std::string::npos &&
+                       diag_json.find("\"usb_port\":\"1-3 (devpath 3)\"") != std::string::npos &&
+                       diag_json.find("\"physical_usb_tested\":false") != std::string::npos &&
+                       text(ui.activity_status_).find("copied to the clipboard") != std::string::npos,
+                       "Copy Diagnostics generates structured CLI-matching JSON and updates clipboard status feedback");
+
         workflow_check(!gtk_widget_get_visible(ui.window_), "functional regression never opens a visible app window");
         const bool motion_before_close = ui.animations_enabled_;
         ui.alive_ = false; gtk_window_destroy(GTK_WINDOW(ui.window_)); ui.window_ = nullptr;

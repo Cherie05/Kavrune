@@ -729,7 +729,7 @@ std::string checksum(const std::string& path, const std::string& algorithm, cons
     return digest.finish();
 }
 
-std::string write_image(const Image& image, int target_fd, uint64_t capacity, bool verify, const ProgressFn& progress, const std::atomic_bool& cancel) {
+std::string write_image(const Image& image, int target_fd, uint64_t capacity, bool verify, const ProgressFn& progress, const std::atomic_bool& cancel, int readback_fd) {
     cancelled(cancel);
     if (!image.raw_writable) throw Error("This image is not compatible with raw USB writing.");
     if (image.size == 0 || image.size > capacity) throw Error("The image is larger than the target capacity.");
@@ -739,8 +739,17 @@ std::string write_image(const Image& image, int target_fd, uint64_t capacity, bo
     const auto source_stat = file_stat(source.get()), target_stat = file_stat(target_fd);
     if (source_stat.st_dev == target_stat.st_dev && source_stat.st_ino == target_stat.st_ino)
         throw Error("The image and target refer to the same file.");
-    const int flags = ::fcntl(target_fd, F_GETFL);
-    if (verify && (flags & O_ACCMODE) == O_WRONLY) throw Error("Verification requires a target descriptor that permits reading.");
+    const int effective_read_fd = readback_fd >= 0 ? readback_fd : target_fd;
+    if (readback_fd >= 0 && readback_fd != target_fd) {
+        validate_descriptor(readback_fd, capacity, false);
+        const auto read_stat = file_stat(readback_fd);
+        if (read_stat.st_dev != target_stat.st_dev || read_stat.st_ino != target_stat.st_ino ||
+            read_stat.st_rdev != target_stat.st_rdev)
+            throw Error("The verification descriptor does not match the target drive.");
+    }
+    const int read_flags = ::fcntl(effective_read_fd, F_GETFL);
+    if (read_flags < 0) system_error("Could not inspect verification descriptor flags");
+    if (verify && (read_flags & O_ACCMODE) == O_WRONLY) throw Error("Verification requires a target descriptor that permits reading.");
     std::string required_hash = image.expected_sha256;
     for (auto& character : required_hash) if (character >= 'A' && character <= 'F') character = static_cast<char>(character - 'A' + 'a');
     if (!required_hash.empty() && (required_hash.size() != 64 || required_hash.find_first_not_of("0123456789abcdef") != std::string::npos))
@@ -766,11 +775,61 @@ std::string write_image(const Image& image, int target_fd, uint64_t capacity, bo
             if (checked.finish() != required_hash)
                 throw Error("The image no longer matches the selected checksum. No image bytes were written; choose the image again.");
         }
-        reporter.emit("Writing", 0, image.size);
+        reporter.emit("Writing", 0, image.size, "Clearing leading and trailing partition headers before streaming image.");
         // Progress callbacks can run application code, so revalidate immediately before writing.
         cancelled(cancel);
         validate_source(image, source.get());
         validate_descriptor(target_fd, capacity, true);
+        {
+            // Wipe the leading 1 MiB and trailing 1 MiB before streaming so smaller
+            // images never leave ghost primary or backup GPT headers on the target.
+            constexpr uint64_t wipe_window = 1024ULL * 1024ULL;
+            size_t sector = 1;
+            size_t align = 4096;
+            const bool is_block = S_ISBLK(target_stat.st_mode);
+            if (is_block) {
+                int logical_sector = 0;
+                if (::ioctl(target_fd, BLKSSZGET, &logical_sector) != 0)
+                    system_error("Could not determine logical sector size before clearing partition headers");
+                if (logical_sector < 512 || logical_sector > 65536 || (logical_sector & (logical_sector - 1)) != 0)
+                    throw Error("Could not clear existing partition headers: unsupported logical sector size.");
+                sector = static_cast<size_t>(logical_sector);
+                if (capacity % sector != 0)
+                    throw Error("Could not clear existing partition headers: target capacity is not sector-aligned.");
+                align = std::max<size_t>(4096, sector);
+            }
+            const uint64_t head_len = std::min<uint64_t>(capacity, wipe_window);
+            const uint64_t tail_raw_start = capacity > wipe_window ? (capacity - wipe_window) : 0;
+            const uint64_t tail_start = std::max<uint64_t>(head_len, tail_raw_start);
+            const uint64_t tail_len = capacity - tail_start;
+            const size_t zero_bytes = static_cast<size_t>(std::max<uint64_t>(head_len, tail_len));
+            if (zero_bytes > 0) {
+                void* raw_zero = nullptr;
+                if (::posix_memalign(&raw_zero, align, std::max<size_t>(align, zero_bytes)) != 0)
+                    throw Error("Could not allocate an aligned buffer to clear existing partition headers.");
+                std::unique_ptr<unsigned char, decltype(&std::free)> zero_buf(
+                    static_cast<unsigned char*>(raw_zero), std::free);
+                std::memset(zero_buf.get(), 0, zero_bytes);
+                try {
+                    if (head_len > 0) {
+                        cancelled(cancel);
+                        touched = true;
+                        write_exact(target_fd, zero_buf.get(), static_cast<size_t>(head_len), 0);
+                    }
+                    if (tail_len > 0) {
+                        cancelled(cancel);
+                        touched = true;
+                        write_exact(target_fd, zero_buf.get(), static_cast<size_t>(tail_len), tail_start);
+                    }
+                    sync_fd(target_fd);
+                    cancelled(cancel);
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (const std::exception& error) {
+                    throw Error(std::string("Failed to clear existing partition headers before writing: ") + error.what());
+                }
+            }
+        }
         for (uint64_t offset = 0; offset < image.size;) {
             cancelled(cancel);
             const size_t count = static_cast<size_t>(std::min<uint64_t>(buffer.size(), image.size - offset));
@@ -792,7 +851,7 @@ std::string write_image(const Image& image, int target_fd, uint64_t capacity, bo
             throw Error("The image changed while writing. The USB does not match the selected checksum; recreate it before use.");
         if (verify) {
             Digest readback("SHA-256");
-            DirectReadback direct(target_fd, S_ISBLK(target_stat.st_mode), image.size, capacity);
+            DirectReadback direct(effective_read_fd, S_ISBLK(target_stat.st_mode), image.size, capacity);
             unsigned char* verify_buffer = direct.buffer(buffer.data());
             reporter.emit("Verifying", 0, image.size);
             for (uint64_t offset = 0; offset < image.size;) {
@@ -1001,6 +1060,86 @@ std::string Device::display_name() const {
     if (!model.empty()) { if (!product.empty()) product += ' '; product += model; }
     if (product.empty()) product = "USB storage";
     return product + " — " + human_size(size) + " (" + path + ")";
+}
+
+std::string json_escape(const std::string& value) {
+    std::ostringstream out;
+    out << '"';
+    for (size_t i = 0; i < value.size();) {
+        const auto first = static_cast<unsigned char>(value[i]);
+        if (first < 0x80) {
+            switch (first) {
+            case '"': out << "\\\""; break;
+            case '\\': out << "\\\\"; break;
+            case '\n': out << "\\n"; break;
+            case '\r': out << "\\r"; break;
+            case '\t': out << "\\t"; break;
+            default:
+                if (first < 0x20 || first == 0x7f) {
+                    out << "\\u00" << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(first) << std::dec;
+                } else {
+                    out << static_cast<char>(first);
+                }
+            }
+            ++i;
+            continue;
+        }
+        const size_t count = first >= 0xc2 && first <= 0xdf ? 2 : first >= 0xe0 && first <= 0xef ? 3 : first >= 0xf0 && first <= 0xf4 ? 4 : 0;
+        uint32_t codepoint = count ? first & ((1U << (7 - count)) - 1) : 0;
+        bool valid = count && count <= value.size() - i;
+        for (size_t j = 1; valid && j < count; ++j) {
+            const auto next = static_cast<unsigned char>(value[i + j]);
+            valid = (next & 0xc0) == 0x80;
+            codepoint = (codepoint << 6) | (next & 0x3f);
+        }
+        valid = valid && (count != 3 || codepoint >= 0x800) && (count != 4 || codepoint >= 0x10000) &&
+                codepoint <= 0x10ffff && !(codepoint >= 0xd800 && codepoint <= 0xdfff);
+        if (!valid) {
+            out << "\xef\xbf\xbd";
+            ++i;
+            continue;
+        }
+        if ((codepoint >= 0x80 && codepoint <= 0x9f) || codepoint == 0x2028 || codepoint == 0x2029 ||
+            (codepoint >= 0x202a && codepoint <= 0x202e) || (codepoint >= 0x2066 && codepoint <= 0x2069)) {
+            out << ' ';
+        } else {
+            out.write(value.data() + i, static_cast<std::streamsize>(count));
+        }
+        i += count;
+    }
+    out << '"';
+    return out.str();
+}
+
+std::string image_json(const Image& image) {
+    std::ostringstream out;
+    out << "{\"name\":" << json_escape(image.name) << ",\"size\":" << image.size
+        << ",\"kind\":" << json_escape(image.kind) << ",\"description\":" << json_escape(image.description)
+        << ",\"bootable\":" << (image.bootable ? "true" : "false")
+        << ",\"raw_writable\":" << (image.raw_writable ? "true" : "false") << '}';
+    return out.str();
+}
+
+std::string device_json(const Device& device) {
+    std::ostringstream out;
+    out << "{\"id\":" << json_escape(device.id) << ",\"name\":" << json_escape(device.display_name())
+        << ",\"path\":" << json_escape(device.path) << ",\"serial\":" << json_escape(device.serial)
+        << ",\"serial_missing\":" << (device.serial_missing ? "true" : "false")
+        << ",\"usb_port\":" << json_escape(device.usb_port)
+        << ",\"vid\":" << json_escape(device.usb_vid)
+        << ",\"pid\":" << json_escape(device.usb_pid)
+        << ",\"size\":" << device.size
+        << ",\"eligible\":" << (device.eligible() ? "true" : "false")
+        << ",\"reason\":" << json_escape(device.safety_reason) << '}';
+    return out.str();
+}
+
+std::string self_test_json(const SelfTestResult& result) {
+    std::ostringstream out;
+    out << "{\"passed\":true,\"bytes\":" << result.bytes
+        << ",\"sha256\":" << json_escape(result.sha256)
+        << ",\"physical_usb_tested\":false}";
+    return out.str();
 }
 
 std::string log_path() {

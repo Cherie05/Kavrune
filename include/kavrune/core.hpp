@@ -40,8 +40,9 @@ struct Image {
 };
 struct Device {
     std::string object_path, drive_path, path, vendor, model, serial, id, connection, sysfs_path;
+    std::string usb_port, usb_vid, usb_pid;
     uint64_t size = 0, device_number = 0, time_detected = 0, time_media_detected = 0;
-    bool removable = false, read_only = false, hint_system = false;
+    bool removable = false, read_only = false, hint_system = false, serial_missing = false;
     std::vector<std::string> partitions, mount_points;
     std::string safety_reason;
     bool eligible() const { return safety_reason.empty(); }
@@ -58,12 +59,16 @@ Image inspect_image(const std::string& path);
 // File identity only; this does not establish a format or write compatibility.
 Image identify_file(const std::string& path);
 std::string checksum(const std::string& path, const std::string& algorithm, const ProgressFn& progress, const std::atomic_bool& cancel);
-std::string write_image(const Image& image, int target_fd, uint64_t capacity, bool verify, const ProgressFn& progress, const std::atomic_bool& cancel);
+std::string write_image(const Image& image, int target_fd, uint64_t capacity, bool verify, const ProgressFn& progress, const std::atomic_bool& cancel, int readback_fd = -1);
 std::string backup_image(int source_fd, uint64_t capacity, const std::string& destination, const ProgressFn& progress, const std::atomic_bool& cancel);
 void read_scan(int source_fd, uint64_t capacity, const ProgressFn& progress, const std::atomic_bool& cancel);
 // Exercises the shared writer using private temporary regular files only.
 SelfTestResult run_self_test(const ProgressFn& progress, const std::atomic_bool& cancel);
 std::string human_size(uint64_t bytes);
+std::string json_escape(const std::string& value);
+std::string image_json(const Image& image);
+std::string device_json(const Device& device);
+std::string self_test_json(const SelfTestResult& result);
 enum class LogLevel { info, warning, error };
 void log_event(const std::string& message, LogLevel level = LogLevel::info);
 std::string log_path();

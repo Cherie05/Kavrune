@@ -1,6 +1,6 @@
 # Privacy notice
 
-Applies to the Kavrune 0.1 preview application in this repository. Last updated: 26 October 2026.
+Applies to the Kavrune 0.2 application in this repository. Last updated: 3 December 2026.
 
 Kavrune has no accounts, advertising, analytics, telemetry, automatic crash reporting, image downloader or automatic upload feature. Its application code does not send images, drive contents, logs or usage reports to the maintainers. You do not need an internet connection to write an image already available on your computer.
 
@@ -11,7 +11,7 @@ This notice describes the application, not the privacy practices of your Linux d
 | Information | Purpose and handling |
 |---|---|
 | Selected image or other file, its path, metadata and checksum | Inspect the file, calculate a checksum, copy it to the confirmed USB and verify the written bytes. Images are not mounted or executed by Kavrune. |
-| Drive model, capacity, serial or other identity, device paths, partitions, mounts and storage topology | Show available drives, protect system storage, validate the chosen drive and perform the requested operation through local UDisks2 and Polkit services. |
+| Drive model, capacity, serial or USB port/VID/PID composite identity, device paths, partitions, mounts and storage topology | Show available drives, protect system storage (including ZFS pools and resolved overlay layers), validate the chosen drive and perform the requested operation through local UDisks2 and Polkit services. |
 | Drive contents | Read during backup, read scan or verification; overwrite only as part of the confirmed write, restore or format operation. |
 | Operation results and errors | Display progress and diagnostics, and append local activity records as described below. |
 | User-selected backup destination | Save an uncompressed full-drive image there. The file can include private files and residual data in otherwise unused areas. A backup is not encrypted by Kavrune. |
@@ -35,7 +35,7 @@ The Activity page can inspect retained local records and current session activit
 
 After finishing an operation, choose **Clear saved activity…** to clear both saved log generations and the current Activity view. Future operations create new records. The command-line `kavrune-cli diagnostics --clear --confirm clear` command likewise clears retained records; `kavrune-cli diagnostics` displays them and `kavrune-cli diagnostics --export FILE` saves a new report. Clearing does not delete exported reports, copies on other systems, clipboard history or system-service logs, and does not guarantee forensic erasure. Package removal preserves your local diagnostics; clear them before uninstalling if you want to remove those records.
 
-Choosing **Copy activity** copies the displayed text to the desktop clipboard; it does not send a report. Choosing **Copy checksum** likewise copies the selected checksum. Clipboard history or other software on your desktop may retain copied text.
+Choosing **Copy activity** copies the displayed text to the desktop clipboard; it does not send a report. Choosing **Copy Diagnostics** copies sanitized structured JSON local diagnostics (version, selected image metadata, discovered drive metadata, safe self-test status and retained activity) to the desktop clipboard; nothing is uploaded. Choosing **Copy checksum** likewise copies the selected checksum. Clipboard history or other software on your desktop may retain copied text.
 
 ## Images, backups and temporary test files
 

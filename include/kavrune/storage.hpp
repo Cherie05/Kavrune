@@ -4,10 +4,15 @@
 #include <gio/gio.h>
 
 namespace kavrune {
+struct RestoreDescriptors {
+    int write_fd = -1; // owned fd; caller closes
+    int read_fd = -1;  // optional owned read-only fd when write_fd is O_WRONLY; -1 if write_fd is O_RDWR
+};
 class Storage {
     GDBusConnection* connection_ = nullptr;
+    const std::atomic_bool* cancel_ = nullptr;
 public:
-    Storage();
+    explicit Storage(const std::atomic_bool* cancel = nullptr);
     ~Storage();
     Storage(const Storage&) = delete;
     Storage& operator=(const Storage&) = delete;
@@ -16,6 +21,7 @@ public:
     bool source_on_device(const std::string& source_path, const Device& target);
     void unmount(const Device& expected);
     int open_device(const Device& expected, bool writable); // owned fd; caller closes
+    RestoreDescriptors open_for_restore(const Device& expected); // owned fds; caller closes
     void rescan(const Device& expected);
     void format(const Device& expected, const FormatOptions& options, const ProgressFn& progress, const std::atomic_bool& cancel);
 };

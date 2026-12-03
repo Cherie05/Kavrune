@@ -2,7 +2,7 @@
 
 An independently implemented Linux desktop application for creating and verifying USB installation media. Written in C++20 with GTK4/libadwaita, GIO D-Bus, and OpenSSL. Project source and original icon are MIT licensed.
 
-**BETA / DEVELOPMENT PREVIEW — under active development.** Version 0.1.0 may contain bugs, unfinished features and unexpected failures. Production qualification, broader physical USB validation and independent security review remain pending. Use spare media for evaluation and keep independent backups. Kavrune is an independent project with original source and artwork; the selected project name does not imply completed trademark clearance.
+**0.2.0 — Development / Hardening Release.** Kavrune is under active development and provided without warranty. Broader physical USB hardware matrix validation and independent security review remain ongoing. Use spare media for evaluation and keep independent backups. Kavrune is an independent project with original source and artwork; the selected project name does not imply completed trademark clearance.
 
 **No warranty; use at your own risk.** Kavrune is provided "as is". To the fullest extent permitted by applicable law, its authors and copyright holders are not responsible or liable for claims, damages or losses arising from the software or its use, including data loss, corrupted media or device and system damage. Keep independent backups and review the [disclaimer](DISCLAIMER.md) and [MIT License](LICENSE).
 
@@ -64,7 +64,7 @@ See [image compatibility](docs/IMAGE_COMPATIBILITY.md) for supported BIOS/UEFI h
 
 Windows installer extraction/WIM splitting, NTFS formatting, compressed-image streaming, distribution-specific persistence, destructive fake-capacity testing, and automatic Linux/Windows installer boot qualification on BIOS/UEFI are **not implemented**. Optical-only and Windows installation images are blocked from raw USB creation. A read-only scan cannot establish actual flash capacity. See [feature status](docs/FEATURE_STATUS.md) and the [release roadmap](docs/ROADMAP.md).
 
-Only external drives with verifiable identities are eligible. Some adapters expose insufficient serial information and will be refused. Filesystems whose physical ancestry cannot be established are refused where necessary for safety. There is no internal-disk override.
+Only external drives with verifiable identities are eligible. Drives with a hardware serial retain strict `Drive.Serial` + `Drive.Id` pinning; blank-serial USB sticks and card readers are pinned by physical USB port `devpath` + `VID` + `PID` + exact capacity + `TimeDetected` and surfaced with a warning banner (`serial_missing`). System topology checks protect Btrfs, ZFS pools/zvols, and overlay backing disks while cleanly skipping virtual/portal/network FUSE mounts. Filesystems whose real local block backing cannot be established fail closed. There is no internal-disk override.
 
 ## Build
 
@@ -91,7 +91,7 @@ The local-header approach is for development on a matching Ubuntu host; it is no
 ./scripts/package.sh
 ```
 
-Packages and the dependency inventory appear under `dist/`. Packaging extracts and checks the new archive without installing it: legal documents, guides, embedded offline notices, desktop metadata, executable permissions and ELF hardening must pass, followed by a disposable-file CLI self-test. The check requires `dpkg-deb`, `readelf` and `gresource` (from `dpkg`, `binutils` and `libglib2.0-bin`). You can repeat it with `python3 scripts/check-package.py dist/kavrune_0.1.0_amd64.deb --self-test`.
+Packages and the dependency inventory appear under `dist/`. Packaging extracts and checks the new archive without installing it: legal documents, guides, embedded offline notices, desktop metadata, executable permissions and ELF hardening must pass, followed by a disposable-file CLI self-test. The check requires `dpkg-deb`, `readelf` and `gresource` (from `dpkg`, `binutils` and `libglib2.0-bin`). You can repeat it with `python3 scripts/check-package.py dist/kavrune_0.2.0_amd64.deb --self-test`. Distro-agnostic `CPACK_DEBIAN_PACKAGE_SHLIBDEPS` computes shared library dependencies per host; Arch/Omarchy AUR (`packaging/aur/PKGBUILD`) and Fedora RPM (`packaging/rpm/kavrune.spec`) packaging specs are also provided.
 
 The package is also checked under process-local network denial and a disposable extraction/overlay/removal/reinstall fixture that preserves user-data sentinels. These checks do not constitute clean-VM package-manager installation or a supported-distribution qualification. Reports and an unsigned source/artifact manifest are saved in `dist/`. Optional manual signing with an existing maintainer key is described in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md); no signing key or automatic update service is created.
 
@@ -117,7 +117,7 @@ To test an image you supply, create a new file destination:
 
 Simulation requires a new regular-file destination and always verifies the written bytes. It never opens a physical storage device. Existing files and symlink image sources are refused.
 
-Raw image writing replaces the image-length prefix of the drive. It is not a secure full-drive erase; older data and signatures beyond that length may remain. Release qualification includes checking stale partition signatures and media prepared by other tools.
+Raw image writing clears the first 1 MiB and final 1 MiB of the target before streaming (to remove stale primary and backup GPT headers) and verifies the written image via `DirectReadback`. It is not a secure full-drive erase; middle regions beyond the image length may retain older data. Release qualification includes checking media prepared by other tools.
 
 ```sh
 ctest --test-dir build --output-on-failure
