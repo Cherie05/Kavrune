@@ -112,7 +112,8 @@ def run_guarded(command: list[str], folder: Path, desktop: bool) -> dict:
         directory.mkdir(mode=0o700)
         environment[name] = str(directory)
     # Isolate from any already running Kavrune instance and the user's desktop.
-    environment.update(GTK_A11Y="none", GSETTINGS_BACKEND="memory", GDK_BACKEND="x11")
+    environment.update(GTK_A11Y="none", GSETTINGS_BACKEND="memory", GDK_BACKEND="x11",
+                       MESA_SHADER_CACHE_DISABLE="true", MESA_DISK_CACHE_DISABLE="true")
     if desktop:
         wrappers = [shutil.which(name) for name in ("dbus-run-session", "xvfb-run", "Xvfb")]
         if not all(wrappers):
@@ -133,7 +134,7 @@ def check(cli: Path, desktop: Path | None, report: Path | None,
           seconds_budget: float, memory_budget_mib: int) -> None:
     if os.geteuid() == 0:
         raise Unsupported("Run the offline test as an ordinary user; Kavrune rejects root operation.")
-    with tempfile.TemporaryDirectory(prefix="kavrune-offline-") as directory:
+    with tempfile.TemporaryDirectory(prefix="kavrune-offline-", ignore_cleanup_errors=True) as directory:
         folder = Path(directory)
         cli_folder = folder / "cli"
         cli_folder.mkdir(mode=0o700)

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — 3 December 2026
+
+- Wire real `GCancellable` bound to the atomic cancellation flag across all D-Bus/UDisks2 calls (`g_bus_get_sync`, `g_dbus_connection_call_sync`, `g_dbus_connection_call_with_unix_fd_list_sync`).
+- Set `G_MAXINT` timeout on all Polkit-authenticated D-Bus operations (`Unmount`, `OpenDevice`, `OpenForRestore`, `Rescan`, `Format`, `CreatePartitionAndFormat`), keeping bounded timeouts for non-interactive queries (`GetManagedObjects`, `CanFormat`).
+- Switch raw image flashing to UDisks2 `Block.OpenForRestore` (with companion non-`O_EXCL` read descriptor when `OpenForRestore` returns `O_WRONLY`) and documented `OpenDevice("rw")` fallback only when unavailable.
+- Fix overly broad fail-closed lockouts for `overlay` (NixOS, Fedora Silverblue/ostree, container overlays), harmless virtual/portal/network FUSE mounts (`fuse.sshfs`, `fuse.rclone`, `fuse.gvfsd-fuse`, `fuse.portal`, AppImage FUSE mounts, `nfs`/`nfs4`/`cifs`/`smb3`, `tmpfs`, etc.), and add non-privileged ZFS pool/zvol backing disk protection.
+- Support blank-serial USB drives via composite hardware pinning (`usb_port` + `VID` + `PID` + exact size + `TimeDetected`), post-FD revalidation, `serial_missing` JSON propagation, and a yellow UI warning banner.
+- Wipe the first 1 MiB and final 1 MiB (clamped for targets < 2 MiB) with sector-aligned buffers and `fsync` before streaming to eliminate ghost backup GPT headers while verifying strictly the incoming image length via `DirectReadback`.
+- Remove hardcoded Ubuntu `t64` library dependencies from `CMakeLists.txt` in favor of `CPACK_DEBIAN_PACKAGE_SHLIBDEPS`, and add Arch/Omarchy AUR (`packaging/aur/PKGBUILD`) and Fedora RPM (`packaging/rpm/kavrune.spec`) specs.
+- Display exact USB model, human-readable + exact byte capacity, physical USB port, and blank-serial warning banner on the destructive confirmation dialog/button, and add one-click **Copy Diagnostics** structured JSON export in Activity.
+
 ## Unreleased packaging work
 
 - Keep key exports, keyrings and generated source-upload files out of publication, and reject armored OpenPGP/encrypted private-key markers and private account-confirmation links with redacted diagnostics. Add real Git-index and force-add regressions; preserve ordinary signing instructions and noreply-history controls.

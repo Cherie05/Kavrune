@@ -1,0 +1,33 @@
+# Template .SRCINFO for kavrune AUR packaging.
+# Before publishing to the AUR or Omarchy, update sha256sums in PKGBUILD via
+# `updpkgsums` against the tagged release tarball and regenerate with:
+#   makepkg --printsrcinfo > .SRCINFO
+pkgbase = kavrune
+	pkgdesc = Native Linux USB image writer with mandatory SHA-256 readback verification
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/Cherie05/Kavrune
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	checkdepends = xorg-server-xvfb
+	checkdepends = dbus
+	makedepends = cmake
+	makedepends = ninja
+	makedepends = pkgconf
+	makedepends = glib2-devel
+	makedepends = python
+	depends = gtk4
+	depends = libadwaita
+	depends = glib2
+	depends = openssl
+	depends = udisks2
+	depends = polkit
+	depends = hicolor-icon-theme
+	optdepends = dosfstools: FAT32 USB formatting support
+	optdepends = exfatprogs: exFAT USB formatting support
+	optdepends = e2fsprogs: ext4 USB formatting support
+	source = kavrune-0.2.0.tar.gz::https://github.com/Cherie05/Kavrune/archive/refs/tags/v0.2.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = kavrune

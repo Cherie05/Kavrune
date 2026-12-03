@@ -76,10 +76,34 @@ bool same_source(const Image& first, const Image& second) {
         first.mtime_sec == second.mtime_sec && first.mtime_nsec == second.mtime_nsec &&
         first.ctime_sec == second.ctime_sec && first.ctime_nsec == second.ctime_nsec;
 }
+std::string format_exact_bytes(uint64_t bytes) {
+    const std::string digits = std::to_string(bytes);
+    std::string grouped;
+    grouped.reserve(digits.size() + digits.size() / 3);
+    for (size_t i = 0; i < digits.size(); ++i) {
+        if (i > 0 && (digits.size() - i) % 3 == 0) grouped += ',';
+        grouped += digits[i];
+    }
+    return grouped + " bytes";
+}
+std::string device_model_label(const Device& d) {
+    std::string product = d.vendor;
+    if (!d.model.empty()) {
+        if (!product.empty()) product += ' ';
+        product += d.model;
+    }
+    return product.empty() ? std::string(_("External USB drive")) : product;
+}
 std::string identity_text(const Device& d) {
-    return d.path + "  ·  " + human_size(d.size) + "  ·  " + (d.connection.empty() ? _("External storage") : d.connection) +
-        "\n" + _("Serial: ") + (d.serial.empty() ? _("not reported") : d.serial) +
-        (d.mount_points.empty() ? "" : "\n" + std::to_string(d.mount_points.size()) + _(" mounted volume(s); they will be unmounted."));
+    std::string text = d.path + "  ·  " + human_size(d.size) + " (" + format_exact_bytes(d.size) + ")  ·  " +
+        (d.connection.empty() ? _("External storage") : d.connection);
+    if (!d.usb_port.empty()) text += "\n" + std::string(_("USB port: ")) + d.usb_port;
+    if (!d.usb_vid.empty() && !d.usb_pid.empty()) text += "  ·  VID:PID " + d.usb_vid + ":" + d.usb_pid;
+    text += "\n" + std::string(_("Serial: ")) +
+        (d.serial_missing ? _("not reported (pinned by USB port, VID:PID, and size)") : d.serial);
+    if (!d.mount_points.empty())
+        text += "\n" + std::to_string(d.mount_points.size()) + _(" mounted volume(s); they will be unmounted.");
+    return text;
 }
 struct UniqueFd {
     int fd;
@@ -229,11 +253,12 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
     GtkWidget *create_ = nullptr, *format_ = nullptr, *backup_ = nullptr, *scan_ = nullptr, *check_ = nullptr;
     GtkWidget *scheme_ = nullptr, *filesystem_ = nullptr, *volume_label_ = nullptr, *format_hint_ = nullptr, *activity_view_ = nullptr, *device_status_ = nullptr;
     GtkWidget* legal_access_ = nullptr;
-    GtkWidget *activity_status_ = nullptr, *activity_reload_ = nullptr, *activity_export_ = nullptr, *activity_clear_ = nullptr;
+    GtkWidget *activity_status_ = nullptr, *activity_reload_ = nullptr, *activity_export_ = nullptr, *activity_clear_ = nullptr, *copy_diagnostics_ = nullptr;
     std::vector<GtkWidget*> persistent_labels_;
     GtkStringList* device_model_ = nullptr;
-    std::vector<GtkWidget*> controls_, dropdowns_, device_details_, device_technical_, device_empty_, device_rows_;
-    std::vector<Device> devices_;
+    std::vector<GtkWidget*> controls_, dropdowns_, device_details_, device_technical_, device_empty_, device_rows_, device_serial_warnings_;
+    std::vector<Device> devices_, all_discovered_devices_;
+    std::optional<SelfTestResult> last_self_test_;
     Image image_;
     std::string digest_, digest_algorithm_ = "sha256", source_issue_hint_;
     std::string device_report_;
@@ -245,6 +270,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
     bool busy_ = false, can_cancel_ = false, refreshing_ = false, syncing_selection_ = false, close_after_ = false;
     guint timer_ = 0;
     guint progress_timer_ = 0;
+    guint copy_feedback_timer_ = 0;
     GtkSettings* settings_ = nullptr;
     gulong motion_changed_ = 0;
     guint inhibit_cookie_ = 0;
@@ -313,6 +339,8 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         }), this);
         append(row, drop); append(contents, row); device_rows_.push_back(row);
         auto* details = label(_("Select your USB from the list."), "card-caption"); gtk_label_set_selectable(GTK_LABEL(details), TRUE); device_details_.push_back(details); append(contents, details);
+        auto* serial_warning = note(_("This USB drive reports no hardware serial number. It is pinned by physical USB port, vendor/product ID (VID:PID), and exact capacity instead."), true);
+        gtk_widget_set_visible(serial_warning, FALSE); device_serial_warnings_.push_back(serial_warning); append(contents, serial_warning);
         auto* bottom = box(GTK_ORIENTATION_HORIZONTAL, 10);
         auto* expander = gtk_expander_new(_("Drive details")); gtk_widget_set_hexpand(expander, TRUE);
         auto* technical = label(_("Select a drive to see its device path and serial number."), "technical-text"); gtk_label_set_selectable(GTK_LABEL(technical), TRUE);
@@ -337,9 +365,13 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         syncing_selection_ = true;
         const auto row = kavrune::ui::selection_row(selected_ < devices_.size() ? std::optional<size_t>(selected_) : std::nullopt, devices_.size());
         for (auto* w : dropdowns_) gtk_drop_down_set_selected(GTK_DROP_DOWN(w), row);
-        const auto* d = selected_device(); std::string text = d ? _("Selected: ") + (d->model.empty() ? _("External drive") : d->model) + " · " + human_size(d->size) : devices_.empty() ? "" : _("Select your USB from the list. Kavrune never chooses a drive for you.");
+        const auto* d = selected_device();
+        std::string text = d ? _("Selected: ") + device_model_label(*d) + " · " + human_size(d->size) +
+            (!d->usb_port.empty() ? " · " + std::string(_("USB port ")) + d->usb_port : "") :
+            devices_.empty() ? "" : _("Select your USB from the list. Kavrune never chooses a drive for you.");
         for (auto* w : device_details_) gtk_label_set_text(GTK_LABEL(w), text.c_str());
         for (auto* w : device_technical_) gtk_label_set_text(GTK_LABEL(w), d ? identity_text(*d).c_str() : _("No drive selected."));
+        for (auto* w : device_serial_warnings_) gtk_widget_set_visible(w, d && d->serial_missing);
         for (auto* w : device_empty_) gtk_widget_set_visible(w, devices_.empty());
         for (auto* w : device_rows_) gtk_widget_set_visible(w, !devices_.empty());
         syncing_selection_ = false;
@@ -530,7 +562,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
             if (progress_test_files_) detail << _("  ·  No USB is used or changed.");
             else if (p.stage == "Writing") detail << _("  ·  Keep the USB connected; saving and verification come next.");
             else if (p.stage == "Verifying") detail << _("  ·  Keep the USB connected until verification finishes.");
-            else if (p.stage == "Preparing") detail << _("Preparing and checking safety. Follow any system authorization prompt.");
+            else if (p.stage == "Preparing") detail << (!p.detail.empty() ? p.detail : _("Preparing and checking safety. Follow any system authorization prompt."));
             else if (!byte_stream) detail << _("Linux is preparing the USB. Keep it connected until this step finishes.");
         }
         detail << '\n' << _("Still working · Elapsed ") << elapsed_text(progress_started_);
@@ -662,6 +694,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
                 }
                 else {
                     const auto* old = self->selected_device(); const std::optional<Device> previous = old ? std::optional<Device>(*old) : std::nullopt;
+                    self->all_discovered_devices_ = found;
                     self->devices_.clear(); unsigned protected_count = 0;
                     for (const auto& d : found) {
                         if (d.eligible()) self->devices_.push_back(d);
@@ -678,7 +711,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
                 if (discovery_report != self->device_report_) { self->device_report_ = discovery_report; self->record(discovery_report); }
                 self->syncing_selection_ = true;
                 std::vector<std::string> choices;
-                for (const auto& d : self->devices_) choices.push_back((d.model.empty() ? _("External drive") : d.model) + " · " + human_size(d.size) + " · " + d.path);
+                for (const auto& d : self->devices_) choices.push_back(device_model_label(d) + " · " + human_size(d.size) + " · " + d.path);
                 kavrune::ui::replace_device_choices(self->device_model_, _("Choose a USB drive…"), choices);
                 self->sync_selection(); self->update_controls();
             });
@@ -853,20 +886,45 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
                 update_controls();
             }, true, false, [this, source](const std::string& heading, const std::string& advice) { source_issue(source.path, heading, advice); });
     }
-    void confirm_device(const char* action, const Device& device, bool destructive, const std::string& plan, Fn execute) {
-        std::string details = device.display_name() + "\n" + identity_text(device) + "\n\n" + plan;
-        if (destructive) details += "\n\n" + std::string(_("All existing files and partitions on this drive will be lost. This operation is not a secure full-drive erase."));
-        else details += "\n\n" + std::string(_("Mounted volumes will be unmounted. This operation reads the drive without changing its contents."));
-        auto* dialog = adw_message_dialog_new(GTK_WINDOW(window_), action, details.c_str());
+    GtkWidget* build_confirm_dialog(const char* action, const Device& device, bool destructive, const std::string& plan, Fn execute) {
+        const std::string model = device_model_label(device);
+        const std::string port = !device.usb_port.empty() ? device.usb_port :
+            (device.connection.empty() ? std::string(_("External storage")) : device.connection);
+        std::ostringstream details;
+        details << _("USB model: ") << model << '\n'
+                << _("Capacity: ") << human_size(device.size) << " (" << format_exact_bytes(device.size) << ")\n"
+                << _("Physical USB port: ") << port << '\n'
+                << _("Device path: ") << device.path << '\n'
+                << _("Serial: ") << (device.serial_missing ? _("not reported (pinned by USB port, VID:PID, and size)") : device.serial);
+        if (!device.usb_vid.empty() && !device.usb_pid.empty())
+            details << "  ·  VID:PID " << device.usb_vid << ':' << device.usb_pid;
+        if (!device.mount_points.empty())
+            details << '\n' << device.mount_points.size() << _(" mounted volume(s); they will be unmounted.");
+        details << "\n\n" << plan;
+        if (destructive) details << "\n\n" << _("All existing files and partitions on this drive will be lost. This operation is not a secure full-drive erase.");
+        else details << "\n\n" << _("Mounted volumes will be unmounted. This operation reads the drive without changing its contents.");
+        auto* dialog = adw_message_dialog_new(GTK_WINDOW(window_), action, details.str().c_str());
         gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
-        adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", _("Cancel")); adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "proceed", action);
-        adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "cancel"); adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+        adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", _("Cancel"));
+        const std::string proceed_label = destructive
+            ? (std::string(action) + " — " + model + " (" + human_size(device.size) + ")")
+            : std::string(action);
+        adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "proceed", proceed_label.c_str());
+        adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+        adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
         if (destructive) {
             adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "proceed", ADW_RESPONSE_DESTRUCTIVE);
             adw_message_dialog_set_response_enabled(ADW_MESSAGE_DIALOG(dialog), "proceed", FALSE);
-            auto* extra = box(GTK_ORIENTATION_VERTICAL, 8); const std::string required = base_name(device.path);
-            append(extra, label(std::string(_("Type the drive name to confirm: ")) + required, "card-caption")); auto* entry = gtk_entry_new();
-            gtk_entry_set_placeholder_text(GTK_ENTRY(entry), required.c_str()); append(extra, entry); adw_message_dialog_set_extra_child(ADW_MESSAGE_DIALOG(dialog), extra);
+            auto* extra = box(GTK_ORIENTATION_VERTICAL, 8);
+            if (device.serial_missing) {
+                append(extra, note(_("This device reports no hardware serial number. It is pinned by physical USB port, VID:PID, and exact capacity."), true));
+            }
+            const std::string required = base_name(device.path);
+            append(extra, label(std::string(_("Type the drive name to confirm: ")) + required, "card-caption"));
+            auto* entry = gtk_entry_new();
+            gtk_entry_set_placeholder_text(GTK_ENTRY(entry), required.c_str());
+            append(extra, entry);
+            adw_message_dialog_set_extra_child(ADW_MESSAGE_DIALOG(dialog), extra);
             struct ConfirmEntry { AdwMessageDialog* dialog; std::string required; };
             g_signal_connect_data(entry, "changed", G_CALLBACK(+[](GtkEditable* e, gpointer data) {
                 auto* c = static_cast<ConfirmEntry*>(data); adw_message_dialog_set_response_enabled(c->dialog, "proceed", c->required == gtk_editable_get_text(e));
@@ -876,24 +934,34 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         auto* callback = new Fn([self, execute = std::move(execute)] { if (self->alive_ && !self->busy_) execute(); });
         g_signal_connect_data(dialog, "response", G_CALLBACK(+[](AdwMessageDialog*, const char* response, gpointer data) {
             if (std::string(response) == "proceed") (*static_cast<Fn*>(data))();
-        }), callback, +[](gpointer p, GClosure*) { delete static_cast<Fn*>(p); }, G_CONNECT_DEFAULT); gtk_window_present(GTK_WINDOW(dialog));
+        }), callback, +[](gpointer p, GClosure*) { delete static_cast<Fn*>(p); }, G_CONNECT_DEFAULT);
+        return dialog;
+    }
+    void confirm_device(const char* action, const Device& device, bool destructive, const std::string& plan, Fn execute) {
+        gtk_window_present(GTK_WINDOW(build_confirm_dialog(action, device, destructive, plan, std::move(execute))));
     }
     void create_media() {
         const auto* selected = selected_device(); if (busy_ || !selected || !selected->eligible() || !image_.raw_writable || !image_.size || image_.size > selected->size || checksum_failed_) return;
         const Device target = *selected; const Image source = image_;
         const std::string plan = std::string(_("Source: ")) + source.name + " (" + human_size(source.size) + ")\n" +
-            _("Plan: unmount volumes, write the original image layout, flush all data, verify every written byte, and refresh the drive.");
+            _("Plan: unmount volumes, clear leading/trailing partition headers, write the original image layout, flush all data, verify every written byte, and refresh the drive.");
         confirm_device(_("Erase USB and create"), target, true, plan, [this, target, source] {
             if (checksum_failed_) return;
             work(_("Creating your USB"), [target, source](const ProgressFn& progress, const std::atomic_bool& cancel) {
-                Storage storage; const auto checked = storage.revalidate(target);
+                Storage storage(&cancel); const auto checked = storage.revalidate(target);
                 const Image current_source = inspect_image(source.path);
                 if (!same_source(source, current_source))
                     throw Error(_("The source image changed after selection. Choose it again before creating media."));
                 if (storage.source_on_device(source.path, checked)) throw Error(_("The source image is stored on the target drive. Move it to another drive first."));
                 if (cancel) throw Cancelled();
                 storage.unmount(checked); const auto current = storage.revalidate(checked);
-                std::string hash; { UniqueFd fd(storage.open_device(current, true)); hash = write_image(source, fd.fd, current.size, true, progress, cancel); }
+                std::string hash;
+                {
+                    const auto fds = storage.open_for_restore(current);
+                    UniqueFd write_fd(fds.write_fd);
+                    UniqueFd read_fd(fds.read_fd);
+                    hash = write_image(source, write_fd.fd, current.size, true, progress, cancel, read_fd.fd);
+                }
                 progress({"Finishing", 0, 0, 0, "Refreshing the USB after verified data has been synchronized."});
                 storage.rescan(current); return hash;
             }, [this](const std::string& hash) {
@@ -912,7 +980,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
             (options.filesystem == "vfat" ? "FAT32" : options.filesystem == "exfat" ? "exFAT" : "ext4") + _(" volume. Label: ") + options.label;
         confirm_device(_("Erase and format drive"), target, true, plan, [this, target, options] {
             work(_("Formatting drive"), [target, options](const ProgressFn& progress, const std::atomic_bool& cancel) {
-                Storage storage; storage.format(target, options, progress, cancel); return std::string(_("Drive formatted successfully. It is ready for files."));
+                Storage storage(&cancel); storage.format(target, options, progress, cancel); return std::string(_("Drive formatted successfully. It is ready for files."));
             }, [this](const std::string& result) { report(_("USB ready for files"), result + " " + _("Open the USB in your file manager to copy files onto it.")); }, false, true);
         });
     }
@@ -933,7 +1001,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
             if (exists_error) { self->message(_("Check the backup folder"), exists_error.message()); return; }
             self->confirm_device(_("Back up drive"), target, false, std::string(_("Save the whole drive (") ) + human_size(target.size) + _(") to:\n") + destination + _("\nExisting files will never be overwritten."), [self, target, destination] {
                 self->work(_("Backing up drive"), [target, destination](const ProgressFn& progress, const std::atomic_bool& cancel) {
-                    Storage storage; const auto checked = storage.revalidate(target);
+                    Storage storage(&cancel); const auto checked = storage.revalidate(target);
                     const std::string parent = std::filesystem::path(destination).parent_path().string();
                     if (storage.source_on_device(parent, checked)) throw Error(_("The backup cannot be saved onto the drive being backed up."));
                     std::error_code space_error;
@@ -955,7 +1023,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         const auto* selected = selected_device(); if (busy_ || !selected) return; const Device target = *selected;
         confirm_device(_("Scan drive"), target, false, _("Read every byte to check for unreadable areas. This scan cannot prove genuine capacity or predict future drive failure."), [this, target] {
             work(_("Scanning drive"), [target](const ProgressFn& progress, const std::atomic_bool& cancel) {
-                Storage storage; const auto checked = storage.revalidate(target); if (cancel) throw Cancelled(); storage.unmount(checked);
+                Storage storage(&cancel); const auto checked = storage.revalidate(target); if (cancel) throw Cancelled(); storage.unmount(checked);
                 const auto current = storage.revalidate(checked); UniqueFd fd(storage.open_device(current, false)); read_scan(fd.fd, current.size, progress, cancel);
                 return std::string(_("No unreadable bytes were found. This does not test genuine capacity or writing. To use the USB's files again, open it in your file manager; its volumes were unmounted during the check."));
             }, [this](const std::string& result) { report(_("USB read check passed"), result); });
@@ -963,14 +1031,54 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
     }
     void safe_test() {
         if (busy_) return;
-        work(_("Running a safe test"), [](const ProgressFn& progress, const std::atomic_bool& cancel) {
-            const auto result = run_self_test(progress, cancel);
-            return human_size(result.bytes) + "\nSHA-256: " + result.sha256;
-        }, [this](const std::string& result) {
+        auto result_out = std::make_shared<SelfTestResult>();
+        work(_("Running a safe test"), [result_out](const ProgressFn& progress, const std::atomic_bool& cancel) {
+            *result_out = run_self_test(progress, cancel);
+            return human_size(result_out->bytes) + "\nSHA-256: " + result_out->sha256;
+        }, [this, result_out](const std::string& result) {
+            last_self_test_ = *result_out;
             report(_("Safe test passed"), _("Writing and verification work with temporary files. No USB was changed. An actual USB and your computer's boot firmware still need testing."));
             technical_result(result + _("\nTemporary test files were removed. No physical drive was opened."));
             record(_("Safe test passed; no USB was changed."));
         }, true, false, {}, true);
+    }
+    std::string diagnostics_json() const {
+        std::string saved_diagnostics;
+        try { saved_diagnostics = read_diagnostics(); }
+        catch (const std::exception&) {
+            auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(activity_view_));
+            GtkTextIter start, end;
+            gtk_text_buffer_get_bounds(buffer, &start, &end);
+            gchar* text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+            saved_diagnostics = text ? text : "";
+            g_free(text);
+        }
+        std::ostringstream out;
+        out << "{\"application\":\"Kavrune\",\"version\":" << json_escape(KAVRUNE_VERSION)
+            << ",\"image\":" << (image_.path.empty() ? "null" : image_json(image_))
+            << ",\"self_test\":" << (last_self_test_ ? self_test_json(*last_self_test_) : "null")
+            << ",\"devices\":[";
+        const auto& listed = !all_discovered_devices_.empty() ? all_discovered_devices_ : devices_;
+        for (size_t i = 0; i < listed.size(); ++i) {
+            if (i > 0) out << ',';
+            out << device_json(listed[i]);
+        }
+        out << "],\"device_report\":" << json_escape(device_report_)
+            << ",\"diagnostics\":" << json_escape(saved_diagnostics) << '}';
+        return out.str();
+    }
+    void copy_structured_diagnostics() {
+        const auto payload = diagnostics_json();
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(window_), payload.c_str());
+        gtk_label_set_text(GTK_LABEL(activity_status_), _("Structured diagnostics JSON copied to the clipboard. Review it for local paths, device IDs, or serials before sharing."));
+        gtk_button_set_label(GTK_BUTTON(copy_diagnostics_), _("Diagnostics copied"));
+        if (copy_feedback_timer_) g_source_remove(copy_feedback_timer_);
+        copy_feedback_timer_ = g_timeout_add(2500, +[](gpointer data) -> gboolean {
+            auto* self = static_cast<Desktop*>(data);
+            self->copy_feedback_timer_ = 0;
+            if (self->alive_ && self->copy_diagnostics_) gtk_button_set_label(GTK_BUTTON(self->copy_diagnostics_), _("Copy Diagnostics"));
+            return G_SOURCE_REMOVE;
+        }, this);
     }
     void build_help() {
         auto* v = page("help"); append(v, hero(_("START HERE"), _("How to use Kavrune"), _("Make a USB in three steps. You do not need to know partition tables or filesystems to create one.")));
@@ -1072,7 +1180,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
     }
     void about() {
         auto* dialog = adw_about_window_new(); adw_about_window_set_application_name(ADW_ABOUT_WINDOW(dialog), "Kavrune");
-        adw_about_window_set_application_icon(ADW_ABOUT_WINDOW(dialog), "org.kavrune.Kavrune"); adw_about_window_set_version(ADW_ABOUT_WINDOW(dialog), KAVRUNE_VERSION " Preview");
+        adw_about_window_set_application_icon(ADW_ABOUT_WINDOW(dialog), "org.kavrune.Kavrune"); adw_about_window_set_version(ADW_ABOUT_WINDOW(dialog), KAVRUNE_VERSION);
         adw_about_window_set_developer_name(ADW_ABOUT_WINDOW(dialog), _("Kavrune contributors")); adw_about_window_set_license_type(ADW_ABOUT_WINDOW(dialog), GTK_LICENSE_MIT_X11);
         adw_about_window_set_copyright(ADW_ABOUT_WINDOW(dialog), _("Copyright © 2026 Kavrune contributors"));
         adw_about_window_set_comments(ADW_ABOUT_WINDOW(dialog), _("An independent Linux-native media utility.\n\nPreview scope: raw hybrid images, mandatory readback verification, formatting, drive backup, checksums, and read-only scans.\n\nWindows installer creation, persistence, compressed images, fake-capacity testing and boot certification are not implemented in this preview. Hardware qualification and security review are required before enterprise deployment.\n\nOriginal project source and artwork are MIT licensed. Dependencies retain their respective licenses."));
@@ -1098,7 +1206,12 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
             auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(activity_view_)); GtkTextIter start, end; gtk_text_buffer_get_bounds(buffer, &start, &end);
             gchar* text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE); gdk_clipboard_set_text(gtk_widget_get_clipboard(window_), text); g_free(text);
             gtk_label_set_text(GTK_LABEL(activity_status_), _("Displayed activity copied to the clipboard. Review it before pasting into a public report."));
-        }); append(row, copy); auto* a = button(_("About Kavrune"), "secondary-button"); click(a, [this] { about(); }); append(row, a); append(v, row);
+        }); append(row, copy);
+        copy_diagnostics_ = button(_("Copy Diagnostics"), "secondary-button");
+        accessible_name(copy_diagnostics_, _("Copy structured diagnostics JSON to clipboard"));
+        gtk_widget_set_tooltip_text(copy_diagnostics_, _("Copy sanitized structured JSON diagnostics (image, devices, self-test, activity)"));
+        click(copy_diagnostics_, [this] { copy_structured_diagnostics(); }); append(row, copy_diagnostics_);
+        auto* a = button(_("About Kavrune"), "secondary-button"); click(a, [this] { about(); }); append(row, a); append(v, row);
         auto* saved = box(GTK_ORIENTATION_VERTICAL, 8);
         activity_reload_ = button(_("Reload saved activity"), "secondary-button"); click(activity_reload_, [this] { load_activity(); }); append(saved, activity_reload_);
         activity_export_ = button(_("Save diagnostics to file…"), "secondary-button"); click(activity_export_, [this] { save_activity(); }); append(saved, activity_export_);
@@ -1126,7 +1239,7 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         }), this);
         auto* outer = box(GTK_ORIENTATION_VERTICAL, 0); auto* header = adw_header_bar_new();
         auto* title = adw_window_title_new("Kavrune", _("USB creator for Linux")); adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), title);
-        auto* badge = label(_("PREVIEW 0.1"), "preview-badge"); gtk_label_set_wrap(GTK_LABEL(badge), FALSE); adw_header_bar_pack_start(ADW_HEADER_BAR(header), badge);
+        auto* badge = label(_("v" KAVRUNE_VERSION), "preview-badge"); gtk_label_set_wrap(GTK_LABEL(badge), FALSE); adw_header_bar_pack_start(ADW_HEADER_BAR(header), badge);
         auto* help = gtk_button_new_from_icon_name("help-browser-symbolic"); gtk_widget_set_tooltip_text(help, _("How to use Kavrune (F1)")); accessible_name(help, _("How to use Kavrune")); click(help, [this] { g_action_group_activate_action(G_ACTION_GROUP(app_), "nav-help", nullptr); }); adw_header_bar_pack_end(ADW_HEADER_BAR(header), help); append(outer, header);
         split_ = adw_overlay_split_view_new(); gtk_widget_set_vexpand(split_, TRUE); append(outer, split_);
         adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), 240); adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), 240);
@@ -1212,11 +1325,11 @@ class Desktop : public std::enable_shared_from_this<Desktop> {
         const char* help_keys[] = {"F1", "<Primary>7", nullptr}; gtk_application_set_accels_for_action(GTK_APPLICATION(app_), "app.nav-help", help_keys);
         update_motion();
         adw_application_window_set_content(ADW_APPLICATION_WINDOW(window_), outer); sync_selection(); update_controls();
-        record(_("Kavrune preview opened. No drive changes occur until an operation is explicitly confirmed."));
+        record(_("Kavrune " KAVRUNE_VERSION " opened. No drive changes occur until an operation is explicitly confirmed."));
     }
 public:
     explicit Desktop(AdwApplication* app) : app_(app) { build(); }
-    ~Desktop() { alive_ = false; cancel_->store(true); release_session(); if (timer_) g_source_remove(timer_); if (progress_timer_) g_source_remove(progress_timer_); if (motion_changed_) g_signal_handler_disconnect(settings_, motion_changed_); g_clear_object(&settings_); g_clear_object(&device_model_); }
+    ~Desktop() { alive_ = false; cancel_->store(true); release_session(); if (timer_) g_source_remove(timer_); if (progress_timer_) g_source_remove(progress_timer_); if (copy_feedback_timer_) g_source_remove(copy_feedback_timer_); if (motion_changed_) g_signal_handler_disconnect(settings_, motion_changed_); g_clear_object(&settings_); g_clear_object(&device_model_); }
     void start() {
         gtk_window_present(GTK_WINDOW(window_)); refresh_devices(); timer_ = g_timeout_add_seconds(4, +[](gpointer data) -> gboolean {
             auto* self = static_cast<Desktop*>(data);
@@ -1235,7 +1348,7 @@ int main(int argc, char** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--smoke-test") options.smoke = true;
-        else if (std::string(argv[i]) == "--version") { puts("Kavrune " KAVRUNE_VERSION " preview"); return 0; }
+        else if (std::string(argv[i]) == "--version") { puts("Kavrune " KAVRUNE_VERSION); return 0; }
         else if (std::string(argv[i]) == "--help") { puts("Kavrune — Linux-native USB media utility\nUsage: kavrune [--smoke-test] [--version]\nRun as your ordinary desktop user. Authorization is requested per operation."); return 0; }
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 2; }
     }

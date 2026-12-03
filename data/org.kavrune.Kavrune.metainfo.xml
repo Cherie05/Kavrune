@@ -3,11 +3,14 @@
   <id>org.kavrune.Kavrune</id><name>Kavrune</name>
   <summary>Create and verify USB installation media on Linux</summary>
   <metadata_license>MIT</metadata_license><project_license>MIT</project_license>
-  <description><p>A native Linux application for streaming raw disk images to external USB drives, verifying every written byte, formatting drives, creating backups and comparing image checksums.</p><p>Version 0.1 is a development preview. Windows installer extraction and distribution-specific persistence are planned.</p></description>
+  <description><p>A native Linux application for streaming raw disk images to external USB drives, verifying every written byte, formatting drives, creating backups and comparing image checksums.</p><p>Supports hybrid ISO/IMG/RAW writing with mandatory DirectReadback verification, ZFS/overlay/FUSE storage topology checks, blank-serial USB pinning, and UDisks2/Polkit authorization.</p></description>
   <launchable type="desktop-id">org.kavrune.Kavrune.desktop</launchable>
   <developer id="org.kavrune"><name>Kavrune contributors</name></developer>
   <url type="homepage">https://github.com/Cherie05/Kavrune</url>
   <url type="bugtracker">https://github.com/Cherie05/Kavrune/issues</url>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.1.0" date="2026-10-14" type="development"/></releases>
+  <releases>
+    <release version="0.2.0" date="2026-12-03" type="development"/>
+    <release version="0.1.0" date="2026-10-14" type="development"/>
+  </releases>
 </component>

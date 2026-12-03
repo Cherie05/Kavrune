@@ -26,26 +26,6 @@ struct Fd {
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
 };
-std::string json(const std::string& value) {
-    gchar* valid = g_utf8_make_valid(value.data(), static_cast<gssize>(value.size()));
-    const std::string safe(valid);
-    g_free(valid);
-    std::ostringstream out;
-    out << '"';
-    for (unsigned char c : safe) {
-        switch (c) {
-        case '"': out << "\\\""; break;
-        case '\\': out << "\\\\"; break;
-        case '\n': out << "\\n"; break;
-        case '\r': out << "\\r"; break;
-        case '\t': out << "\\t"; break;
-        default:
-            if (c < 32) out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << unsigned(c) << std::dec;
-            else out << char(c);
-        }
-    }
-    return out.str() + '"';
-}
 const char* image_issue_name(af::ImageIssue issue) {
     switch (issue) {
     case af::ImageIssue::incomplete: return "incomplete";
@@ -96,11 +76,18 @@ af::Device target(af::Storage& storage, const Options& opts) {
     if (!d.eligible()) throw af::Error("Drive protected: " + d.safety_reason);
     if (required(opts, "--confirm") != d.path) throw af::Error("Confirmation must match the displayed device path exactly: " + d.path);
     std::cerr << "Target: " << d.display_name() << " | " << d.path << " | " << af::human_size(d.size)
-              << " | serial " << d.serial << '\n';
+              << " (" << d.size << " bytes)";
+    if (!d.usb_port.empty()) std::cerr << " | port " << d.usb_port;
+    if (!d.usb_vid.empty() && !d.usb_pid.empty()) std::cerr << " | VID:PID " << d.usb_vid << ':' << d.usb_pid;
+    if (d.serial_missing)
+        std::cerr << " | serial NOT REPORTED (pinned by USB port, VID:PID, and exact size)";
+    else
+        std::cerr << " | serial " << d.serial;
+    std::cerr << '\n';
     return storage.revalidate(d);
 }
 void help() {
-    std::cout << "Kavrune " KAVRUNE_VERSION " — native Linux USB media utility (development preview)\n\n"
+    std::cout << "Kavrune " KAVRUNE_VERSION " — native Linux USB media utility\n\n"
       "Usage:\n"
       "  kavrune-cli devices [--all] [--json]\n"
       "  kavrune-cli inspect IMAGE [--json]\n"
@@ -126,7 +113,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, stop);
     try {
         if (argc < 2 || std::string(argv[1]) == "--help" || std::string(argv[1]) == "help") { help(); return 0; }
-        if (std::string(argv[1]) == "--version") { std::cout << "Kavrune " KAVRUNE_VERSION " preview\n"; return 0; }
+        if (std::string(argv[1]) == "--version") { std::cout << "Kavrune " KAVRUNE_VERSION "\n"; return 0; }
         if (::geteuid() == 0) throw af::Error("Run Kavrune as a normal user. UDisks2 and Polkit authorize individual storage operations.");
         std::string command = argv[1];
         if (command == "diagnostics") {
@@ -144,8 +131,7 @@ int main(int argc, char** argv) {
             const auto result = af::run_self_test(report, cancelled);
             std::cerr << '\n';
             if (opts.count("--json"))
-                std::cout << "{\"passed\":true,\"bytes\":" << result.bytes << ",\"sha256\":" << json(result.sha256)
-                          << ",\"physical_usb_tested\":false}\n";
+                std::cout << af::self_test_json(result) << '\n';
             else std::cout << "Safe test passed. Writing and SHA-256 verification succeeded.\n"
                            << "No USB drives were accessed or changed.\n"
                            << "Tested " << af::human_size(result.bytes) << ". SHA-256: " << result.sha256 << '\n'
@@ -159,13 +145,11 @@ int main(int argc, char** argv) {
             try { image = af::inspect_image(argv[2]); }
             catch (const af::ImageError& error) {
                 if (!opts.count("--json")) throw;
-                std::cout << "{\"error\":" << json(error.what()) << ",\"issue\":" << json(image_issue_name(error.issue()))
-                          << ",\"advice\":" << json(error.advice()) << "}\n";
+                std::cout << "{\"error\":" << af::json_escape(error.what()) << ",\"issue\":" << af::json_escape(image_issue_name(error.issue()))
+                          << ",\"advice\":" << af::json_escape(error.advice()) << "}\n";
                 return 1;
             }
-            if (opts.count("--json")) std::cout << "{\"name\":" << json(image.name) << ",\"size\":" << image.size
-                << ",\"kind\":" << json(image.kind) << ",\"description\":" << json(image.description)
-                << ",\"bootable\":" << (image.bootable ? "true" : "false") << ",\"raw_writable\":" << (image.raw_writable ? "true" : "false") << "}\n";
+            if (opts.count("--json")) std::cout << af::image_json(image) << '\n';
             else std::cout << image.name << "\n" << image.kind << " | " << af::human_size(image.size) << "\n"
                            << image.description << "\nRaw writing: " << (image.raw_writable ? "supported" : "blocked") << '\n';
             return 0;
@@ -208,7 +192,7 @@ int main(int argc, char** argv) {
         }
         if (command == "devices") {
             auto opts = options(argc, argv, 2, {"--all", "--json"});
-            af::Storage storage;
+            af::Storage storage(&cancelled);
             auto devices = storage.devices();
             bool first = true;
             if (opts.count("--json")) std::cout << '[';
@@ -216,11 +200,17 @@ int main(int argc, char** argv) {
                 if (!d.eligible() && !opts.count("--all")) continue;
                 if (opts.count("--json")) {
                     if (!first) std::cout << ',';
-                    std::cout << "{\"id\":" << json(d.id) << ",\"name\":" << json(d.display_name()) << ",\"path\":" << json(d.path)
-                         << ",\"serial\":" << json(d.serial) << ",\"size\":" << d.size << ",\"eligible\":" << (d.eligible() ? "true" : "false")
-                         << ",\"reason\":" << json(d.safety_reason) << '}';
-                } else std::cout << d.display_name() << " | " << d.path << " | " << af::human_size(d.size)
-                    << "\n  ID: " << d.id << "\n  " << (d.eligible() ? "Eligible external drive" : "Protected: " + d.safety_reason) << '\n';
+                    std::cout << af::device_json(d);
+                } else {
+                    std::cout << d.display_name() << " | " << d.path << " | " << af::human_size(d.size)
+                              << " (" << d.size << " bytes)"
+                              << "\n  ID: " << d.id;
+                    if (!d.usb_port.empty()) std::cout << "\n  USB port: " << d.usb_port;
+                    if (!d.usb_vid.empty() && !d.usb_pid.empty()) std::cout << "  VID:PID " << d.usb_vid << ':' << d.usb_pid;
+                    if (d.serial_missing)
+                        std::cout << "\n  Warning: hardware serial not reported (pinned by USB port, VID:PID, and exact size)";
+                    std::cout << "\n  " << (d.eligible() ? "Eligible external drive" : "Protected: " + d.safety_reason) << '\n';
+                }
                 first = false;
             }
             if (opts.count("--json")) std::cout << "]\n";
@@ -233,7 +223,7 @@ int main(int argc, char** argv) {
         auto allowed = std::vector<std::string>{"--device", "--confirm"};
         if (command == "format") allowed.insert(allowed.end(), {"--scheme", "--filesystem", "--label"});
         auto opts = options(argc, argv, image_arg ? 3 : 2, allowed);
-        af::Storage storage;
+        af::Storage storage(&cancelled);
         auto d = target(storage, opts);
         if (command == "format") {
             af::FormatOptions fmt;
@@ -252,8 +242,10 @@ int main(int argc, char** argv) {
             storage.unmount(d);
             std::string hash;
             {
-                Fd fd(storage.open_device(d, true));
-                hash = af::write_image(image, fd.fd, d.size, true, report, cancelled);
+                const auto fds = storage.open_for_restore(d);
+                Fd write_fd(fds.write_fd);
+                Fd read_fd(fds.read_fd);
+                hash = af::write_image(image, write_fd.fd, d.size, true, report, cancelled, read_fd.fd);
             }
             storage.rescan(d);
             std::cerr << '\n';
